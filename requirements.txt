@@ -1,0 +1,4 @@
+imageio-ffmpeg
+pygame
+pyinstaller
+yt-dlp

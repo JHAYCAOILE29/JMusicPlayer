@@ -16,7 +16,7 @@ Paste a YouTube link into the app to add it to the playback queue.
 ## Build a Windows executable
 
 ```powershell
-pyinstaller AutoYouTubeAudioPlayer.spec
+pyinstaller JMusicPlayer.spec
 ```
 
 The executable is written to `dist/`.

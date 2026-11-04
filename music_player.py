@@ -1,9 +1,12 @@
+import ctypes
+import json
 import os
 import queue
 import shutil
 import tempfile
 import threading
 import tkinter as tk
+import uuid
 from tkinter import ttk
 from urllib.parse import urlparse
 
@@ -22,6 +25,99 @@ ACCENT = "#ff693c"
 ACCENT_DARK = "#71351f"
 
 
+def _read_windows_system_volume():
+    if os.name != "nt":
+        return None
+
+    class GUID(ctypes.Structure):
+        _fields_ = [
+            ("Data1", ctypes.c_uint32),
+            ("Data2", ctypes.c_uint16),
+            ("Data3", ctypes.c_uint16),
+            ("Data4", ctypes.c_ubyte * 8),
+        ]
+
+    def guid(value):
+        parsed = uuid.UUID(value)
+        return GUID(
+            parsed.time_low,
+            parsed.time_mid,
+            parsed.time_hi_version,
+            (ctypes.c_ubyte * 8).from_buffer_copy(parsed.bytes[8:]),
+        )
+
+    def method(interface, index, result_type, argument_types):
+        vtable = ctypes.cast(
+            interface, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))
+        ).contents
+        return ctypes.WINFUNCTYPE(
+            result_type, ctypes.c_void_p, *argument_types
+        )(vtable[index])
+
+    ole32 = ctypes.OleDLL("ole32")
+    ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    ole32.CoInitializeEx.restype = ctypes.c_long
+    ole32.CoUninitialize.argtypes = []
+    ole32.CoCreateInstance.argtypes = [
+        ctypes.POINTER(GUID),
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.POINTER(GUID),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    ole32.CoCreateInstance.restype = ctypes.c_long
+
+    enumerator = ctypes.c_void_p()
+    device = ctypes.c_void_p()
+    endpoint = ctypes.c_void_p()
+    initialized = ole32.CoInitializeEx(None, 0) >= 0
+    try:
+        result = ole32.CoCreateInstance(
+            ctypes.byref(guid("BCDE0395-E52F-467C-8E3D-C4579291692E")),
+            None,
+            1,
+            ctypes.byref(guid("A95664D2-9614-4F35-A746-DE8DB63617E6")),
+            ctypes.byref(enumerator),
+        )
+        if result < 0:
+            return None
+
+        result = method(
+            enumerator, 4, ctypes.c_long,
+            [ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)],
+        )(enumerator, 0, 0, ctypes.byref(device))
+        if result < 0:
+            return None
+
+        result = method(
+            device, 3, ctypes.c_long,
+            [ctypes.POINTER(GUID), ctypes.c_uint32, ctypes.c_void_p,
+             ctypes.POINTER(ctypes.c_void_p)],
+        )(
+            device,
+            ctypes.byref(guid("5CDF2C82-841E-4546-9722-0CF74078229A")),
+            1,
+            None,
+            ctypes.byref(endpoint),
+        )
+        if result < 0:
+            return None
+
+        volume = ctypes.c_float()
+        result = method(
+            endpoint, 9, ctypes.c_long, [ctypes.POINTER(ctypes.c_float)]
+        )(endpoint, ctypes.byref(volume))
+        if result < 0:
+            return None
+        return min(1.0, max(0.0, volume.value))
+    finally:
+        for interface in (endpoint, device, enumerator):
+            if interface:
+                method(interface, 2, ctypes.c_ulong, [])(interface)
+        if initialized:
+            ole32.CoUninitialize()
+
+
 class AutoPlayerApp:
     def __init__(self, root):
         self.root = root
@@ -32,10 +128,21 @@ class AutoPlayerApp:
         self.root.resizable(False, False)
         self.root.configure(bg=BACKGROUND)
 
+        self.settings_path = self._get_settings_path()
+        settings, self.settings_error = self._load_settings()
+        saved_volume = settings.get("volume")
+        if saved_volume is None:
+            saved_volume = _read_windows_system_volume()
+        if saved_volume is None:
+            saved_volume = 0.7
+        self.last_volume = min(1.0, max(0.0, saved_volume))
+        self.muted = settings.get("muted", False)
+
         pygame.mixer.init()
-        pygame.mixer.music.set_volume(0.7)
+        pygame.mixer.music.set_volume(0.0 if self.muted else self.last_volume)
 
         self.tracks = []
+        self.track_limit = 50
         self.current_index = None
         self.paused = False
         self.closing = False
@@ -45,9 +152,65 @@ class AutoPlayerApp:
         self._configure_styles()
         self._load_control_images()
         self._build_ui()
+        self.root.bind_all("<KeyPress>", self._handle_keyboard_shortcut)
+        if self.settings_error:
+            self.status_label.config(text=self.settings_error, fg=ACCENT)
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.root.after(150, self._process_download_results)
         self.root.after(400, self._check_track_finished)
+
+    def _get_settings_path(self):
+        config_dir = os.environ.get("LOCALAPPDATA")
+        if not config_dir:
+            config_dir = os.path.join(os.path.expanduser("~"), ".config")
+        return os.path.join(config_dir, "JMusicPlayer", "settings.json")
+
+    def _load_settings(self):
+        try:
+            with open(self.settings_path, encoding="utf-8") as settings_file:
+                settings = json.load(settings_file)
+        except FileNotFoundError:
+            return {}, None
+        except (OSError, json.JSONDecodeError):
+            return {}, "Could not read saved volume settings; using system volume"
+
+        if not isinstance(settings, dict):
+            return {}, "Could not read saved volume settings; using system volume"
+        volume = settings.get("volume")
+        if isinstance(volume, (int, float)) and not isinstance(volume, bool):
+            settings["volume"] = min(1.0, max(0.0, float(volume)))
+        else:
+            settings.pop("volume", None)
+        settings["muted"] = bool(settings.get("muted", False))
+        return settings, None
+
+    def _save_settings(self):
+        settings_dir = os.path.dirname(self.settings_path)
+        temporary_path = None
+        try:
+            os.makedirs(settings_dir, exist_ok=True)
+            with tempfile.NamedTemporaryFile(
+                "w",
+                encoding="utf-8",
+                dir=settings_dir,
+                prefix="settings-",
+                suffix=".tmp",
+                delete=False,
+            ) as settings_file:
+                temporary_path = settings_file.name
+                json.dump(
+                    {"volume": self.last_volume, "muted": self.muted},
+                    settings_file,
+                )
+            os.replace(temporary_path, self.settings_path)
+        except OSError as error:
+            if hasattr(self, "status_label"):
+                self.status_label.config(
+                    text=f"Could not save volume settings: {error}", fg=ACCENT
+                )
+        finally:
+            if temporary_path and os.path.exists(temporary_path):
+                os.remove(temporary_path)
 
     def _configure_styles(self):
         style = ttk.Style()
@@ -61,6 +224,15 @@ class AutoPlayerApp:
             darkcolor=ACCENT,
         )
         style.configure(
+            "Music.Horizontal.TProgressbar",
+            background=ACCENT,
+            troughcolor="#514b46",
+            bordercolor=BACKGROUND,
+            lightcolor=ACCENT,
+            darkcolor=ACCENT,
+            thickness=1,
+        )
+        style.configure(
             "Music.Vertical.TScrollbar",
             background=BORDER,
             troughcolor=PANEL,
@@ -70,6 +242,9 @@ class AutoPlayerApp:
 
     def _load_control_images(self):
         asset_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "asset")
+        self.previous_icon = tk.PhotoImage(
+            file=os.path.join(asset_dir, "Previous.png")
+        ).subsample(14, 14)
         self.play_icon = tk.PhotoImage(file=os.path.join(asset_dir, "play.png")).subsample(14, 14)
         self.pause_icon = tk.PhotoImage(file=os.path.join(asset_dir, "pause.png")).subsample(14, 14)
         self.next_icon = tk.PhotoImage(file=os.path.join(asset_dir, "next.png")).subsample(14, 14)
@@ -148,10 +323,42 @@ class AutoPlayerApp:
             font=("Consolas", 8),
         ).grid(row=0, column=0, sticky="w")
         self.count_label = tk.Label(
-            queue_header, text="0 TRACKS", bg=BACKGROUND, fg=MUTED,
+            queue_header, text=f"0 / {self.track_limit} TRACKS", bg=BACKGROUND, fg=MUTED,
             font=("Consolas", 8),
         )
-        self.count_label.grid(row=0, column=1, sticky="e")
+        self.count_label.grid(row=0, column=1, sticky="e", padx=(0, 6))
+        self.limit_down_button = tk.Button(
+            queue_header,
+            text="-",
+            command=lambda: self._change_track_limit(-50),
+            bg=FIELD,
+            fg=TEXT,
+            activebackground=BORDER,
+            activeforeground=TEXT,
+            relief="flat",
+            font=("Segoe UI", 8, "bold"),
+            cursor="hand2",
+            width=2,
+            borderwidth=0,
+            highlightthickness=0,
+        )
+        self.limit_down_button.grid(row=0, column=2, sticky="e", padx=(0, 3))
+        self.limit_up_button = tk.Button(
+            queue_header,
+            text="+",
+            command=lambda: self._change_track_limit(50),
+            bg=FIELD,
+            fg=TEXT,
+            activebackground=BORDER,
+            activeforeground=TEXT,
+            relief="flat",
+            font=("Segoe UI", 8, "bold"),
+            cursor="hand2",
+            width=2,
+            borderwidth=0,
+            highlightthickness=0,
+        )
+        self.limit_up_button.grid(row=0, column=3, sticky="e")
 
         queue_panel = tk.Frame(self.root, bg=PANEL)
         queue_panel.grid(row=2, column=0, sticky="nsew", padx=16)
@@ -215,29 +422,39 @@ class AutoPlayerApp:
 
         controls = tk.Frame(player, bg=BACKGROUND)
         controls.grid(row=3, column=0, columnspan=6, sticky="ew")
-        controls.grid_columnconfigure(3, weight=1)
-
-        self.play_button = self._control_button(controls, self.toggle_play, 0, self.play_icon)
-        self.next_button = self._control_button(controls, self.next_track, 1, self.next_icon)
-        self.stop_button = self._control_button(
-            controls, self.stop_and_remove_current, 2, self.stop_icon
+        controls.grid_columnconfigure(4, weight=1)
+        self.duration_bar = ttk.Progressbar(
+            controls, maximum=100, value=0, style="Music.Horizontal.TProgressbar",
+        )
+        self.duration_bar.grid(
+            row=0, column=0, columnspan=4, sticky="ew", pady=(0, 7)
         )
 
+        self.previous_button = self._control_button(
+            controls, self.previous_track, 0, self.previous_icon
+        )
+        self.play_button = self._control_button(controls, self.toggle_play, 1, self.play_icon)
+        self.next_button = self._control_button(controls, self.next_track, 2, self.next_icon)
+        self.stop_button = self._control_button(
+            controls, self.stop_and_remove_current, 3, self.stop_icon
+        )
+        self.stop_button.grid_configure(padx=0)
+
         tk.Label(
-            controls, text="v1.1.0", bg=BACKGROUND, fg="#6f655c",
+            controls, text="v2.0.0", bg=BACKGROUND, fg="#6f655c",
             font=("Consolas", 7),
-        ).grid(row=0, column=3)
+        ).grid(row=1, column=4)
 
         tk.Label(
             controls, image=self.volume_icon, bg=BACKGROUND,
-        ).grid(row=0, column=4, sticky="e", padx=(8, 4))
-        self.volume = tk.DoubleVar(value=0.7)
+        ).grid(row=1, column=5, sticky="e", padx=(8, 4))
+        self.volume = tk.DoubleVar(value=0.0 if self.muted else self.last_volume)
         volume_slider = ttk.Scale(
             controls, from_=0, to=1, variable=self.volume,
             command=self._set_volume, style="Music.Horizontal.TScale",
             length=150,
         )
-        volume_slider.grid(row=0, column=5, sticky="e")
+        volume_slider.grid(row=1, column=6, sticky="e")
 
     def _control_button(self, parent, command, column, image):
         button = tk.Button(
@@ -256,7 +473,7 @@ class AutoPlayerApp:
             takefocus=False,
             cursor="hand2",
         )
-        button.grid(row=0, column=column, padx=(0, 8))
+        button.grid(row=1, column=column, padx=(0, 8))
         return button
 
     def _clear_placeholder(self, _event):
@@ -279,8 +496,15 @@ class AutoPlayerApp:
             self.status_label.config(text="Enter a valid YouTube link", fg=ACCENT)
             return
 
+        if len(self.tracks) >= self.track_limit:
+            self.status_label.config(
+                text="Track limit reached; increase it to add more", fg=ACCENT
+            )
+            return
+
         self.url_entry.delete(0, tk.END)
         self._restore_placeholder(None)
+        self.queue_list.focus_set()
         track = {"url": url, "title": "Adding track…", "path": None, "temp_dir": None}
         self.tracks.append(track)
         self._refresh_queue()
@@ -314,6 +538,7 @@ class AutoPlayerApp:
                     items.append({
                         "url": item_url,
                         "title": entry.get("title") or "Adding track…",
+                        "duration": entry.get("duration"),
                     })
             if not items:
                 raise ValueError("No available tracks were found at this link.")
@@ -364,7 +589,7 @@ class AutoPlayerApp:
                     return
                 self.download_results.put((
                     "ready", track, info.get("title", track["title"]),
-                    audio_path, temp_dir, None,
+                    audio_path, temp_dir, None, info.get("duration"),
                 ))
             except Exception as error:
                 shutil.rmtree(temp_dir, ignore_errors=True)
@@ -410,21 +635,36 @@ class AutoPlayerApp:
                 position = self._track_index(track)
                 if position is None:
                     continue
+                available_slots = max(0, self.track_limit - (len(self.tracks) - 1))
+                queued_items = items[:available_slots]
                 queued_tracks = [
-                    {"url": item["url"], "title": item["title"], "path": None, "temp_dir": None}
-                    for item in items
+                    {
+                        "url": item["url"],
+                        "title": item["title"],
+                        "duration": item.get("duration"),
+                        "path": None,
+                        "temp_dir": None,
+                    }
+                    for item in queued_items
                 ]
                 self.tracks[position:position + 1] = queued_tracks
                 if self.current_index is not None and position < self.current_index:
                     self.current_index += len(queued_tracks) - 1
-                self.status_label.config(
-                    text=f"Queued {len(queued_tracks)} track(s); downloading…", fg=MUTED
-                )
-                self.progress_label.config(text="0%")
-                self.pending_download_batches += 1
-                threading.Thread(
-                    target=self._download_tracks, args=(queued_tracks,), daemon=True
-                ).start()
+                if queued_tracks:
+                    suffix = "; track limit reached" if len(queued_tracks) < len(items) else ""
+                    self.status_label.config(
+                        text=f"Queued {len(queued_tracks)} track(s){suffix}; downloading…",
+                        fg=MUTED,
+                    )
+                    self.progress_label.config(text="0%")
+                    self.pending_download_batches += 1
+                    threading.Thread(
+                        target=self._download_tracks, args=(queued_tracks,), daemon=True
+                    ).start()
+                else:
+                    self.status_label.config(
+                        text="Track limit reached; increase it to add more", fg=ACCENT
+                    )
                 self._refresh_queue()
                 continue
 
@@ -441,8 +681,13 @@ class AutoPlayerApp:
                     self.current_index -= 1
                 self.status_label.config(text=f"Could not add track: {error[:70]}", fg=ACCENT)
             else:
-                _, _, title, path, temp_dir, _ = result
-                track.update(title=title, path=path, temp_dir=temp_dir)
+                _, _, title, path, temp_dir, _, duration = result
+                track.update(
+                    title=title,
+                    path=path,
+                    temp_dir=temp_dir,
+                    duration=duration or track.get("duration"),
+                )
                 self.status_label.config(text=f"Added: {title[:55]}", fg=MUTED)
 
             self._refresh_queue()
@@ -452,7 +697,13 @@ class AutoPlayerApp:
         self.root.after(150, self._process_download_results)
 
     def _refresh_queue(self):
-        self.count_label.config(text=f"{len(self.tracks)} TRACKS")
+        self.count_label.config(text=f"{len(self.tracks)} / {self.track_limit} TRACKS")
+        self.limit_down_button.config(
+            state=tk.NORMAL if self.track_limit > 50 else tk.DISABLED
+        )
+        self.limit_up_button.config(
+            state=tk.NORMAL if self.track_limit < 300 else tk.DISABLED
+        )
         self.queue_list.delete(0, tk.END)
         self.empty_label.place_forget() if self.tracks else self.empty_label.place(x=16, y=15)
         for index, track in enumerate(self.tracks):
@@ -465,6 +716,10 @@ class AutoPlayerApp:
         if self.current_index is not None and self.current_index < len(self.tracks):
             self.queue_list.selection_set(self.current_index)
             self.queue_list.activate(self.current_index)
+
+    def _change_track_limit(self, amount):
+        self.track_limit = min(300, max(50, self.track_limit + amount))
+        self._refresh_queue()
 
     def _track_index(self, track):
         return next(
@@ -499,6 +754,7 @@ class AutoPlayerApp:
         self.play_button.config(image=self.pause_icon)
         self.title_label.config(text=track["title"])
         self.status_label.config(text="Now playing", fg=MUTED)
+        self._update_playback_progress(0)
         self._refresh_queue()
 
     def toggle_play(self):
@@ -534,6 +790,28 @@ class AutoPlayerApp:
                 return
         self.status_label.config(text="No more tracks in the queue", fg=MUTED)
 
+    def previous_track(self):
+        if self.current_index is None:
+            self.toggle_play()
+            return
+        for index in range(self.current_index - 1, -1, -1):
+            if self.tracks[index].get("path"):
+                self._play_track(index)
+                return
+        self._play_track(self.current_index)
+
+    def _update_playback_progress(self, position=None):
+        if position is None:
+            position = max(0, pygame.mixer.music.get_pos() / 1000)
+        duration = 0
+        if self.current_index is not None and self.current_index < len(self.tracks):
+            duration = self.tracks[self.current_index].get("duration") or 0
+        percent = min(100, position * 100 / duration) if duration else 0
+        self.duration_bar.configure(value=percent)
+
+    def _reset_playback_progress(self):
+        self.duration_bar.configure(value=0)
+
     def stop_and_remove_current(self):
         if self.current_index is None:
             self.status_label.config(text="No track is playing", fg=MUTED)
@@ -550,6 +828,7 @@ class AutoPlayerApp:
         self.play_button.config(image=self.play_icon)
         self.title_label.config(text="Nothing queued")
         self.status_label.config(text="Track stopped and removed", fg=MUTED)
+        self._reset_playback_progress()
         self._refresh_queue()
         for index, track in enumerate(self.tracks):
             if track.get("path"):
@@ -571,11 +850,14 @@ class AutoPlayerApp:
         self.title_label.config(text="Nothing queued")
         self.status_label.config(text="Queue cleared", fg=MUTED)
         self.progress_label.config(text="")
+        self._reset_playback_progress()
         self._refresh_queue()
 
     def _check_track_finished(self):
         if self.closing:
             return
+        if self.current_index is not None and not self.paused:
+            self._update_playback_progress()
         if self.current_index is not None and not self.paused and not pygame.mixer.music.get_busy():
             finished_index = self.current_index
             finished_track = self.tracks.pop(finished_index)
@@ -587,6 +869,7 @@ class AutoPlayerApp:
             self.paused = False
             self.play_button.config(image=self.play_icon)
             self.title_label.config(text="Nothing queued")
+            self._reset_playback_progress()
             self._refresh_queue()
             for index in range(finished_index, len(self.tracks)):
                 if self.tracks[index].get("path"):
@@ -597,11 +880,55 @@ class AutoPlayerApp:
                 self.status_label.config(text=message, fg=MUTED)
         self.root.after(400, self._check_track_finished)
 
+    def _handle_keyboard_shortcut(self, event):
+        if event.widget.winfo_class() in ("Entry", "TEntry", "Text"):
+            return
+
+        shortcuts = {
+            "space": self.toggle_play,
+            "Right": self.next_track,
+            "Left": self.previous_track,
+            "Up": lambda: self._adjust_volume(0.05),
+            "Down": lambda: self._adjust_volume(-0.05),
+            "m": self._toggle_mute,
+            "M": self._toggle_mute,
+        }
+        action = shortcuts.get(event.keysym)
+        if action:
+            action()
+            return "break"
+
     def _set_volume(self, value):
-        pygame.mixer.music.set_volume(float(value))
+        volume = min(1.0, max(0.0, float(value)))
+        if volume > 0:
+            self.last_volume = volume
+            self.muted = False
+        else:
+            self.muted = True
+        pygame.mixer.music.set_volume(volume)
+        self._save_settings()
+
+    def _adjust_volume(self, amount):
+        volume = min(1.0, max(0.0, self.last_volume + amount))
+        if volume == 0:
+            self.muted = True
+        else:
+            self.last_volume = volume
+            self.muted = False
+        self.volume.set(0.0 if self.muted else self.last_volume)
+        pygame.mixer.music.set_volume(0.0 if self.muted else self.last_volume)
+        self._save_settings()
+
+    def _toggle_mute(self):
+        self.muted = not self.muted
+        volume = 0.0 if self.muted else self.last_volume
+        self.volume.set(volume)
+        pygame.mixer.music.set_volume(volume)
+        self._save_settings()
 
     def close(self):
         self.closing = True
+        self._save_settings()
         pygame.mixer.quit()
         for track in self.tracks:
             if track.get("temp_dir"):

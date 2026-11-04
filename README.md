@@ -20,3 +20,10 @@ pyinstaller JMusicPlayer.spec
 ```
 
 The executable is written to `dist/`.
+
+## Patching the app
+
+When asked to "patch the app," apply the requested changes, increment the patch
+version shown in the player controls (for example, `v2.0.0` to `v2.0.1`), then
+rebuild with `pyinstaller JMusicPlayer.spec` so `dist/JMusicPlayer.exe` contains
+the updated app.

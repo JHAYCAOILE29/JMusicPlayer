@@ -153,6 +153,7 @@ class AutoPlayerApp:
         self._load_control_images()
         self._build_ui()
         self.root.bind_all("<KeyPress>", self._handle_keyboard_shortcut)
+        self.root.bind_all("<Button-1>", self._handle_click_outside_queue)
         if self.settings_error:
             self.status_label.config(text=self.settings_error, fg=ACCENT)
         self.root.protocol("WM_DELETE_WINDOW", self.close)
@@ -441,7 +442,7 @@ class AutoPlayerApp:
         self.stop_button.grid_configure(padx=0)
 
         tk.Label(
-            controls, text="v2.0.0", bg=BACKGROUND, fg="#6f655c",
+            controls, text="v2.0.1", bg=BACKGROUND, fg="#6f655c",
             font=("Consolas", 7),
         ).grid(row=1, column=4)
 
@@ -888,8 +889,10 @@ class AutoPlayerApp:
             "space": self.toggle_play,
             "Right": self.next_track,
             "Left": self.previous_track,
-            "Up": lambda: self._adjust_volume(0.05),
-            "Down": lambda: self._adjust_volume(-0.05),
+            "equal": lambda: self._adjust_volume(0.05),
+            "minus": lambda: self._adjust_volume(-0.05),
+            "s": self.stop_and_remove_current,
+            "S": self.stop_and_remove_current,
             "m": self._toggle_mute,
             "M": self._toggle_mute,
         }
@@ -897,6 +900,17 @@ class AutoPlayerApp:
         if action:
             action()
             return "break"
+
+    def _handle_click_outside_queue(self, event):
+        if event.widget is self.queue_list:
+            return
+
+        self.queue_list.selection_clear(0, tk.END)
+        if (
+            event.widget is not self.url_entry
+            and self.root.focus_get() is self.url_entry
+        ):
+            self.root.focus_set()
 
     def _set_volume(self, value):
         volume = min(1.0, max(0.0, float(value)))

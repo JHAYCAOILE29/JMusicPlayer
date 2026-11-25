@@ -1,4 +1,7 @@
-imageio-ffmpeg
-pygame
-pyinstaller
-yt-dlp
+# yt-dlp is kept as a minimum version on purpose: YouTube changes often break
+# older releases, so always install the newest one before building.
+yt-dlp[default]>=2026.10.26
+imageio-ffmpeg==0.8.0
+pygame-ce==2.5.8
+pillow==13.0.0
+pyinstaller==6.22.3

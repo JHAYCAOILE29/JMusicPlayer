@@ -605,6 +605,8 @@ class AutoPlayerApp:
             saved_volume = 0.7
         self.last_volume = min(1.0, max(0.0, saved_volume))
         self.muted = settings.get("muted", False)
+        self.compact = settings.get("compact") is True
+        self.full_geometry = None
         self.save_job = None
 
         pygame.mixer.init()
@@ -629,6 +631,9 @@ class AutoPlayerApp:
         self._refresh_queue()
         self._set_idle_display()
         self._update_volume_display()
+        if self.compact:
+            self.compact = False
+            self.root.after_idle(lambda: self._set_compact(True, save=False))
 
         self.root.bind_all("<KeyPress>", self._handle_keyboard_shortcut)
         self.root.bind_all("<Button-1>", self._handle_click_outside_queue, add="+")
@@ -696,7 +701,7 @@ class AutoPlayerApp:
         self.root.grid_rowconfigure(2, weight=1)
 
         # Header
-        header = tk.Frame(self.root, bg=BACKGROUND)
+        header = self.header = tk.Frame(self.root, bg=BACKGROUND)
         header.grid(row=0, column=0, sticky="ew", padx=20, pady=(18, 14))
         header.grid_columnconfigure(1, weight=1)
         tk.Label(header, image=self.header_logo, bg=BACKGROUND).grid(
@@ -711,7 +716,7 @@ class AutoPlayerApp:
         ).grid(row=0, column=2, sticky="e")
 
         # Link input
-        input_row = tk.Frame(self.root, bg=BACKGROUND)
+        input_row = self.input_row = tk.Frame(self.root, bg=BACKGROUND)
         input_row.grid(row=1, column=0, sticky="ew", padx=20, pady=(0, 14))
         input_row.grid_columnconfigure(0, weight=1)
 
@@ -750,7 +755,7 @@ class AutoPlayerApp:
         self.clear_button.grid(row=0, column=2)
 
         # Queue card
-        queue_card = RoundedPanel(self.root, SURFACE, padding=(16, 14))
+        queue_card = self.queue_card = RoundedPanel(self.root, SURFACE, padding=(16, 14))
         queue_card.grid(row=2, column=0, sticky="nsew", padx=20)
         queue_body = queue_card.body
         queue_body.grid_columnconfigure(0, weight=1)
@@ -814,7 +819,7 @@ class AutoPlayerApp:
         ).pack(pady=(2, 0))
 
         # Player card
-        player_card = RoundedPanel(
+        player_card = self.player_card = RoundedPanel(
             self.root, SURFACE, padding=(18, 16), auto_height=True
         )
         player_card.grid(row=3, column=0, sticky="ew", padx=20, pady=(14, 20))
@@ -832,13 +837,19 @@ class AutoPlayerApp:
             player, text="", bg=SURFACE, fg=MUTED, anchor="w", font=(FONT, 9),
         )
         self.status_label.grid(row=1, column=1, sticky="new")
+        self.compact_button = PillButton(
+            player, "▴", self.toggle_compact, 28, 24,
+            fill=SURFACE_HIGH, hover=SURFACE_HOVER, pressed=SURFACE, fg=MUTED,
+            font=(FONT, 9), radius=8,
+        )
+        self.compact_button.grid(row=0, column=2, rowspan=2, sticky="ne", padx=(10, 0))
         # A tiny requested width stops long titles from widening the window;
         # the grid stretches the labels to the available space.
         self.title_label.configure(width=1)
         self.status_label.configure(width=1)
 
         progress_row = tk.Frame(player, bg=SURFACE)
-        progress_row.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(12, 4))
+        progress_row.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(12, 4))
         progress_row.grid_columnconfigure(1, weight=1)
         self.elapsed_label = tk.Label(
             progress_row, text="0:00", bg=SURFACE, fg=MUTED, font=(FONT, 8), width=5,
@@ -856,12 +867,12 @@ class AutoPlayerApp:
         self.total_label.grid(row=0, column=2)
 
         controls = tk.Frame(player, bg=SURFACE)
-        controls.grid(row=3, column=0, columnspan=2, sticky="ew")
+        controls.grid(row=3, column=0, columnspan=3, sticky="ew")
         controls.grid_columnconfigure(0, weight=1, uniform="side")
         controls.grid_columnconfigure(2, weight=1, uniform="side")
 
         tk.Label(
-            controls, text="Space  play · ← →  skip · M  mute", bg=SURFACE, fg=SUBTLE,
+            controls, text="Space  play · ← →  skip · M  mute · C  mini", bg=SURFACE, fg=SUBTLE,
             font=(FONT, 8), anchor="w",
         ).grid(row=0, column=0, sticky="w")
 
@@ -886,6 +897,44 @@ class AutoPlayerApp:
             always_show_knob=True,
         )
         self.volume_slider.grid(row=0, column=1)
+
+    def toggle_compact(self):
+        self._set_compact(not self.compact)
+
+    def _set_compact(self, compact, save=True):
+        """Show only the player card (compact) or the full window."""
+        if compact == self.compact:
+            return
+        self.compact = compact
+        if self.root.state() == "zoomed":
+            self.root.state("normal")
+        if compact:
+            self.full_geometry = self.root.geometry()
+            if self.root.focus_get() is self.url_entry:
+                self.root.focus_set()
+            for widget in (self.header, self.input_row, self.queue_card):
+                widget.grid_remove()
+            self.player_card.grid_configure(pady=(20, 20))
+            self.compact_button.configure(text="▾")
+            self.root.update_idletasks()
+            width = self.root.winfo_width()
+            height = self.root.winfo_reqheight()
+            self.root.minsize(640, height)
+            self.root.resizable(True, False)
+            self.root.geometry(f"{width}x{height}")
+        else:
+            for widget in (self.header, self.input_row, self.queue_card):
+                widget.grid()
+            self.player_card.grid_configure(pady=(14, 20))
+            self.compact_button.configure(text="▴")
+            self.root.resizable(True, True)
+            self.root.minsize(640, 560)
+            if self.full_geometry:
+                # Keep the current width and position; restore the old height.
+                height = self.full_geometry.split("+", 1)[0].split("x")[1]
+                self.root.geometry(f"{self.root.winfo_width()}x{height}")
+        if save:
+            self._schedule_save()
 
     def _stepper_button(self, parent, text, amount):
         return PillButton(
@@ -1360,6 +1409,8 @@ class AutoPlayerApp:
             "S": self.stop_and_remove_current,
             "m": self._toggle_mute,
             "M": self._toggle_mute,
+            "c": self.toggle_compact,
+            "C": self.toggle_compact,
         }
         action = shortcuts.get(event.keysym)
         if action:
@@ -1428,7 +1479,8 @@ class AutoPlayerApp:
             self.root.after_cancel(self.save_job)
             self.save_job = None
         error = save_settings(
-            self.settings_path, {"volume": self.last_volume, "muted": self.muted}
+            self.settings_path,
+            {"volume": self.last_volume, "muted": self.muted, "compact": self.compact},
         )
         if error and not self.closing:
             self._set_status(error, error=True)

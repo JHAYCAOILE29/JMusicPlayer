@@ -23,6 +23,7 @@ python music_player.py
 | `=` or `+` / `-` | Volume up / down |
 | `M` | Mute / unmute (or click the speaker icon) |
 | `S` | Stop and remove the current track |
+| `C` | Toggle compact mode (or click the ▴ button on the player card) |
 | `Enter` / double-click | Play the selected queue track |
 
 Drag or click the progress bar to seek. Scroll over the volume slider to

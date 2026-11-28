@@ -21,7 +21,7 @@ from PIL import Image, ImageDraw, ImageEnhance, ImageTk  # noqa: E402
 
 
 APP_NAME = "JMusicPlayer"
-VERSION = "v2.0.2"
+VERSION = "v2.0.3"
 ASSET_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "asset")
 
 TEMP_PREFIX = "music_player_"

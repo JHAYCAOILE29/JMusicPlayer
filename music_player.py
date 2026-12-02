@@ -356,7 +356,6 @@ class RoundedPanel(tk.Canvas):
             self.after_idle(self._fit_height)
 
     def _fit_height(self, _event=None):
-        self.body.update_idletasks()
         height = self.body.winfo_reqheight() + 2 * self.pady
         if int(self.cget("height")) != height:
             self.configure(height=height)
@@ -633,7 +632,8 @@ class AutoPlayerApp:
         self._update_volume_display()
         if self.compact:
             self.compact = False
-            self.root.after_idle(lambda: self._set_compact(True, save=False))
+            self.root.update_idletasks()
+            self._set_compact(True, save=False)
 
         self.root.bind_all("<KeyPress>", self._handle_keyboard_shortcut)
         self.root.bind_all("<Button-1>", self._handle_click_outside_queue, add="+")
@@ -909,6 +909,7 @@ class AutoPlayerApp:
         if self.root.state() == "zoomed":
             self.root.state("normal")
         if compact:
+            self.root.update_idletasks()
             self.full_geometry = self.root.geometry()
             if self.root.focus_get() is self.url_entry:
                 self.root.focus_set()
@@ -916,6 +917,8 @@ class AutoPlayerApp:
                 widget.grid_remove()
             self.player_card.grid_configure(pady=(20, 20))
             self.compact_button.configure(text="▾")
+            self.root.update_idletasks()
+            self.player_card._fit_height()
             self.root.update_idletasks()
             width = self.root.winfo_width()
             height = self.root.winfo_reqheight()

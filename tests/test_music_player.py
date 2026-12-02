@@ -1,7 +1,9 @@
 import json
 import os
 import tempfile
+import tkinter as tk
 import unittest
+from unittest.mock import patch
 
 import music_player as mp
 
@@ -146,6 +148,44 @@ class CleanupStaleTempDirsTests(unittest.TestCase):
             self.assertFalse(os.path.exists(old))
             self.assertTrue(os.path.exists(fresh))
             self.assertTrue(os.path.exists(other))
+
+
+class CompactModeStartupTests(unittest.TestCase):
+    def test_compact_startup_sizes_window_to_player_card(self):
+        with tempfile.TemporaryDirectory() as folder:
+            settings_path = os.path.join(folder, "settings.json")
+            mp.save_settings(settings_path, {"volume": 0.5, "muted": False, "compact": True})
+            try:
+                root = tk.Tk()
+            except tk.TclError as error:
+                self.skipTest(f"Tk display unavailable: {error}")
+            try:
+                root.attributes("-alpha", 0.0)
+            except tk.TclError:
+                pass
+            with (
+                patch.object(mp, "default_settings_path", return_value=settings_path),
+                patch.object(mp.pygame, "mixer"),
+            ):
+                app = mp.AutoPlayerApp(root)
+                try:
+                    root.update()
+                    self.assertTrue(app.compact)
+                    card_height = int(app.player_card.cget("height"))
+                    self.assertGreater(card_height, 100)
+                    self.assertEqual(root.winfo_width(), 760)
+                    self.assertEqual(root.winfo_height(), card_height + 40)
+                    self.assertEqual(root.minsize()[1], card_height + 40)
+                    app.toggle_compact()
+                    root.update()
+                    self.assertFalse(app.compact)
+                    self.assertEqual(root.winfo_height(), 640)
+                    app.toggle_compact()
+                    root.update()
+                    self.assertTrue(app.compact)
+                    self.assertEqual(root.winfo_height(), card_height + 40)
+                finally:
+                    app.close()
 
 
 if __name__ == "__main__":
